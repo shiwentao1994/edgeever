@@ -6,8 +6,12 @@ name: Update deployed EdgeEver
 # The rare customized Fork must explicitly opt in to merge preservation.
 
 on:
-  schedule:
-    - cron: "17 2 * * *"
+  # schedule:
+  #   # Disabled: scheduling is handled by the external Cloudflare Worker.
+  #   # Beijing time (UTC+8): 02:03, 08:03, 14:03, 20:03 daily.
+  #   - cron: "3 0,6,12,18 * * *"
+
+  # Human-initiated runs. These retain the force-redeploy behavior.
   workflow_dispatch:
     inputs:
       channel:
@@ -18,6 +22,20 @@ on:
         options:
           - stable
           - edge
+      # Keep this input during migration so the old Worker remains compatible.
+      trigger_source:
+        description: Legacy trigger source (remove after Cloudflare migration)
+        required: false
+        default: manual
+        type: choice
+        options:
+          - manual
+          - cloudflare-scheduler
+
+  # External Cloudflare Scheduler; GitHub records this as repository_dispatch.
+  repository_dispatch:
+    types:
+      - cloudflare-scheduler
 permissions:
   contents: write
   issues: write
@@ -35,10 +53,13 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       UPSTREAM_REPOSITORY: tianma-if/edgeever
-      UPDATE_CHANNEL: ${{ inputs.channel || vars.EDGE_EVER_UPDATE_CHANNEL || 'stable' }}
+      UPDATE_CHANNEL: ${{ inputs.channel || github.event.client_payload.channel || vars.EDGE_EVER_UPDATE_CHANNEL || 'stable' }}
+      TRIGGER_SOURCE: ${{ github.event_name == 'repository_dispatch' && 'cloudflare-scheduler' || inputs.trigger_source || 'manual' }}
       # A manual run is an explicit request to publish the selected version.
       # Scheduled checks remain no-op when the Fork is already aligned.
-      FORCE_REDEPLOY: ${{ github.event_name == 'workflow_dispatch' }}
+      # Cloudflare's daily dispatch should behave like a scheduled check, not a forced redeploy.
+      # Manual Actions runs retain the explicit force-redeploy behavior.
+      FORCE_REDEPLOY: ${{ github.event_name == 'workflow_dispatch' && inputs.trigger_source != 'cloudflare-scheduler' }}
       PRESERVE_FORK_CHANGES: ${{ vars.EDGE_EVER_PRESERVE_FORK_CHANGES || 'false' }}
 
     steps:
@@ -128,7 +149,15 @@ jobs:
             cp scripts/upstream-sync-plan.mjs "${planner_path}"
           fi
 
+          # Normalize old CF workflow_dispatch runs before the upstream planner
+          # sees the event name; otherwise it mistakes them for manual redeploys.
+          planner_event_name="${GITHUB_EVENT_NAME}"
+          if [ "${TRIGGER_SOURCE}" = "cloudflare-scheduler" ]; then
+            planner_event_name="repository_dispatch"
+          fi
+
           IFS=$'\t' read -r update_required align_mode reason republish_only < <(
+            GITHUB_EVENT_NAME="${planner_event_name}" \
             EDGE_SYNC_CONTENT_MATCHES_TARGET="${content_matches_target}" \
             EDGE_SYNC_FORCE_REDEPLOY="${FORCE_REDEPLOY}" \
             EDGE_SYNC_HEAD_EQUALS_TARGET="${head_equals_target}" \
@@ -211,6 +240,7 @@ jobs:
           echo "channel=${UPDATE_CHANNEL} target=${target_ref}@${target_commit:0:12} (v${target_version}) head=${head_commit:0:12} (v${head_version}) reason=${reason} align=${align_mode} update=${update_required} republish=${republish_only}"
 
       - name: Align to upstream
+        id: align
         if: steps.upstream.outputs.update_required == 'true'
         env:
           TARGET_COMMIT: ${{ steps.upstream.outputs.target_commit }}
@@ -240,6 +270,7 @@ jobs:
         uses: oven-sh/setup-bun@v2
 
       - name: Verify customized merge
+        id: verify
         if: steps.upstream.outputs.align_mode == 'merge'
         run: |
           set -euo pipefail
@@ -419,3 +450,128 @@ jobs:
               --title "${title}" \
               --body "The daily update from \`${UPSTREAM_REPOSITORY}\` (${TARGET_REF}) could not be aligned or verified. The current production deployment was left unchanged. Open the failed **Update deployed EdgeEver** workflow run for details (see the job summary for channel/target/reason), then retry it manually after resolving the problem."
           fi
+
+      - name: Send Server酱³ notification
+        if: always()
+        continue-on-error: true
+        env:
+          SC3_API_URL: ${{ secrets.SC3_API_URL }}
+          UPSTREAM_OUTCOME: ${{ steps.upstream.outcome }}
+          ALIGN_OUTCOME: ${{ steps.align.outcome }}
+          VERIFY_OUTCOME: ${{ steps.verify.outcome }}
+          ALIGN_MODE: ${{ steps.upstream.outputs.align_mode || 'none' }}
+          UPDATE_REQUIRED: ${{ steps.upstream.outputs.update_required }}
+          REPUBLISH_ONLY: ${{ steps.upstream.outputs.republish_only }}
+          UPDATE_CHANNEL: ${{ inputs.channel || github.event.client_payload.channel || vars.EDGE_EVER_UPDATE_CHANNEL || 'stable' }}
+          TARGET_REF: ${{ steps.upstream.outputs.target_ref || 'unknown' }}
+          TARGET_VERSION: ${{ steps.upstream.outputs.target_version || 'unknown' }}
+          SYNC_REASON: ${{ steps.upstream.outputs.reason || 'unknown' }}
+          PUBLISH_OUTCOME: ${{ steps.publish.outcome }}
+          PUBLISH_MODE: ${{ steps.publish.outputs.mode || 'none' }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SC3_API_URL:-}" ]; then
+            echo "::notice title=Server酱³ notification skipped::Add the SC3_API_URL Actions secret to enable push notifications."
+            echo "Server酱³ notification skipped: the SC3_API_URL secret is not configured." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          beijing_time="$(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
+          title=""
+          result=""
+
+          if [ "${UPSTREAM_OUTCOME}" != "success" ]; then
+            title="EdgeEver 同步流程失败"
+            case "${UPSTREAM_OUTCOME}" in
+              failure)
+                result="上游版本检查或解析步骤执行失败（步骤结果：${UPSTREAM_OUTCOME}）。请查看 GitHub Actions 运行记录定位错误。"
+                ;;
+              skipped)
+                result="上游版本检查步骤未执行，通常表示同步前置检查已失败或流程提前中止。请查看 GitHub Actions 运行记录确认失败步骤。"
+                ;;
+              *)
+                result="上游版本检查未能成功完成（步骤结果：${UPSTREAM_OUTCOME}）。请查看 GitHub Actions 运行记录。"
+                ;;
+            esac
+
+          elif [ "${UPDATE_REQUIRED}" = "true" ]; then
+            if [ "${ALIGN_OUTCOME}" != "success" ]; then
+              title="EdgeEver 上游同步准备失败"
+              result="已确认需要更新，但将上游版本应用到 Fork 的步骤未成功完成（结果：${ALIGN_OUTCOME}）。Git 发布和 Cloudflare 部署均未成功执行。请检查同步准备步骤。"
+
+            elif [ "${ALIGN_MODE}" = "merge" ] && [ "${VERIFY_OUTCOME}" != "success" ]; then
+              title="EdgeEver 自定义合并验证失败"
+              result="上游版本已合并到临时工作区，但自定义合并验证未通过或未完成（结果：${VERIFY_OUTCOME}）。本次没有发布 Git 提交，也没有请求 Cloudflare 部署。请检查依赖安装、迁移、测试、类型检查和构建结果。"
+
+            elif [ "${PUBLISH_OUTCOME}" != "success" ]; then
+              title="EdgeEver 更新发布失败"
+              result="上游版本已完成同步准备与必要验证，但 Git 提交或推送到 main 未成功（结果：${PUBLISH_OUTCOME}）。Cloudflare 部署未被请求。请检查 Git 发布步骤。"
+
+            elif [ "${DEPLOY_OUTCOME}" != "success" ]; then
+              title="EdgeEver 部署请求失败"
+              result="上游更新已成功发布到 main，但 Cloudflare 部署触发步骤未成功完成（结果：${DEPLOY_OUTCOME}）。请检查 Cloudflare Git 集成或 Deploy Hook。"
+
+            else
+              title="EdgeEver 更新完成"
+              result="已成功同步上游版本并推送到 main，Cloudflare 部署触发步骤也已成功完成。注意：此状态只代表部署请求成功，线上部署是否完成仍需在 Cloudflare Deployments 中确认。"
+            fi
+
+          elif [ "${REPUBLISH_ONLY}" = "true" ]; then
+            if [ "${PUBLISH_OUTCOME}" != "success" ]; then
+              title="EdgeEver 手动重新部署失败"
+              result="本次没有检测到上游代码更新；手动重部署所需的空提交未能成功推送到 main（结果：${PUBLISH_OUTCOME}），因此没有请求 Cloudflare 构建。请检查 Git 发布步骤。"
+
+            elif [ "${DEPLOY_OUTCOME}" != "success" ]; then
+              title="EdgeEver 手动重部署触发失败"
+              result="本次没有检测到上游代码更新，重部署空提交已成功推送到 main，但 Cloudflare 部署触发步骤未成功完成（结果：${DEPLOY_OUTCOME}）。请检查 Cloudflare Git 集成或 Deploy Hook。"
+
+            else
+              title="EdgeEver 重新部署请求成功"
+              result="代码已与所选上游版本一致。本次手动运行已推送空提交，并成功完成 Cloudflare 部署触发步骤。线上部署是否完成仍需在 Cloudflare Deployments 中确认。"
+            fi
+
+          elif [ "${SYNC_REASON}" = "customized_contains_target" ]; then
+            title="EdgeEver 暂无更新"
+            result="Fork 已包含所选上游版本，同时保留了本地自定义修改。本次无需再次合并或同步，也没有推送提交或请求新的 Cloudflare 部署。"
+
+          else
+            title="EdgeEver 暂无更新"
+            result="当前产品代码已与所选上游目标一致，本次没有推送代码，也没有请求新的 Cloudflare 部署。"
+          fi
+
+          desp="$(cat <<EOF
+          **执行结果：** ${result}
+
+          **更新通道：** ${UPDATE_CHANNEL}
+          **上游目标：** ${TARGET_REF}（v${TARGET_VERSION}）
+          **判定原因：** ${SYNC_REASON}
+          **北京时间：** ${beijing_time}
+
+          [查看 GitHub Actions 运行记录](${RUN_URL})
+          EOF
+          )"
+
+          # Server酱³ may return HTTP 2xx even when its application API rejects
+          # the push. Check the JSON code before reporting the notification as sent.
+          if ! response="$(curl --silent --show-error --fail --max-time 20 \
+            --request POST "${SC3_API_URL}" \
+            --data-urlencode "title=${title}" \
+            --data-urlencode "desp=${desp}" \
+            --data-urlencode "tags=EdgeEver")"; then
+            echo "::warning title=Server酱³ notification failed::The notification HTTP request failed; the sync result is not changed."
+            echo "Server酱³ notification HTTP request failed. The sync job result is unaffected." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          api_code="$(jq -r 'if type == "object" and has("code") then (.code | tostring) else empty end' <<< "${response}" 2>/dev/null || true)"
+          if [ "${api_code}" != "0" ]; then
+            echo "::warning title=Server酱³ notification rejected::The API response did not contain code=0."
+            echo "Server酱³ API did not confirm delivery (code=${api_code:-missing}). The sync job result is unaffected." >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          echo "Server酱³ notification confirmed by API: ${title} (tag: EdgeEver)." >> "${GITHUB_STEP_SUMMARY}"
